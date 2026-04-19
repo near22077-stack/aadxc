@@ -19,7 +19,9 @@ metadata:
     - max_speech_duration_s: Force-splits long speech chunks at internal silences
     - neg_threshold: Hysteresis for stable segmentation in noisy audio
     - speech_pad_ms: Internal padding (no manual sample-based padding needed)
-    JAV-tuned defaults: threshold=0.5, speech_pad_ms=200, min_speech_duration_ms=100.
+    JAV max-line-coverage defaults (v1.9.0, aligned with module ctor 2026-04):
+    threshold=0.25, speech_pad_ms=400, min_speech_duration_ms=80,
+    min_silence_duration_ms=80. Override via presets (conservative / aggressive).
   version: "1.0.0"
   tags:
     - speech-segmentation
@@ -49,19 +51,24 @@ contract:
 # =============================================================================
 spec:
   # --- Core VAD Parameters ---
-  threshold: 0.35    # JAV-tuned: captures speech overlapping with breathing/moaning
-  neg_threshold: null  # Auto-calculated as threshold - 0.15 by v6.2 (= 0.20)
+  # v1.9.0 JAV max-line-coverage tuning. Values aligned with
+  # SileroV6SpeechSegmenter module ctor defaults (2026-04 audit) so GUI users
+  # and pipeline code see identical settings. Upstream library defaults are
+  # (threshold=0.5, min_speech=250ms, min_silence=100ms, speech_pad=30ms) —
+  # those are too conservative for JAV audio with breathing/moaning overlays.
+  threshold: 0.25            # aggressive speech capture over background noise
+  neg_threshold: null        # auto = max(threshold-0.15, 0.01) = 0.10
 
   # --- Duration Filters ---
-  min_speech_duration_ms: 100   # Preserve short Japanese utterances (はい, ね, うん)
-  max_speech_duration_s: null   # Inherits from max_group_duration_s (safety net)
-  min_silence_duration_ms: 100  # v6.2 default, detect short pauses
+  min_speech_duration_ms: 80    # preserve very short Japanese utterances (はい, え, ん)
+  max_speech_duration_s: null   # inherits max_group_duration_s (safety net)
+  min_silence_duration_ms: 80   # detect rapid pauses in fast Japanese dialogue
 
   # --- Segment Padding ---
   # speech_pad_ms is handled internally by v6.2 (no manual sample-based padding)
-  speech_pad_ms: 250  # Capture Japanese soft onsets and trailing particles/breath tails
+  speech_pad_ms: 400  # capture soft onsets & trailing particles/breath tails
 
-  # --- v6.2 max_speech_duration split behavior ---
+  # --- v6.2 max_speech_duration split behavior (upstream defaults) ---
   min_silence_at_max_speech: 98          # v6.2 default
   use_max_poss_sil_at_max_speech: true   # v6.2 default
 
