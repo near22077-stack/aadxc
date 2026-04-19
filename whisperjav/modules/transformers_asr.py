@@ -39,12 +39,37 @@ class TransformersASR:
 
     # v1.9.0: Updated to kotoba-whisper-v2.2 (March 2026, best Japanese accuracy)
     # Built on Whisper large-v3 encoder, Japanese-optimized decoder
+    #
+    # VERIFIED 2026-04 from HF model card (https://huggingface.co/kotoba-tech/kotoba-whisper-v2.2):
+    #   torch_dtype = torch.float16 if torch.cuda.is_available() else torch.float32
+    #   model_kwargs = {"attn_implementation": "sdpa"} if torch.cuda.is_available() else {}
+    #   pipe = pipeline(
+    #       model=model_id, torch_dtype=torch_dtype, device=device,
+    #       model_kwargs=model_kwargs, batch_size=8,
+    #       trust_remote_code=True,        # REQUIRED — v2.2 ships a custom
+    #   )                                   # ASR pipeline wrapping pyannote
+    #   result = pipe(audio, chunk_length_s=15, add_punctuation=True,
+    #                 add_silence_start=0.5, add_silence_end=0.5)
+    #
+    # Two accuracy-critical requirements verified by this audit:
+    #   (1) trust_remote_code=True — without it, HF silently falls back to the
+    #       vanilla Whisper pipeline and loses v2.2's diarization + punctuator.
+    #   (2) float16 on CUDA (NOT bfloat16) — card's validated configuration.
+    # batch_size=8 (card's recommended value) biases toward accuracy on 8GB-class
+    # GPUs; WhisperJAV previously over-subscribed batch_size=16.
     DEFAULT_MODEL_ID = "kotoba-tech/kotoba-whisper-v2.2"
-    DEFAULT_CHUNK_LENGTH = 15  # Optimal for distil-large-v3 architecture
+    DEFAULT_CHUNK_LENGTH = 15  # HF card default
     DEFAULT_STRIDE = None  # None = chunk_length / 6
-    DEFAULT_BATCH_SIZE = 16  # Kotoba recommends 16
+    DEFAULT_BATCH_SIZE = 8  # HF card recommendation for kotoba-whisper-v2.2
     DEFAULT_LANGUAGE = "ja"
     DEFAULT_TASK = "transcribe"
+
+    # Models that ship a custom HF pipeline and require trust_remote_code=True
+    # at load time. We match on model-id prefix so forks (e.g. mirrors / local
+    # paths that end with "kotoba-whisper-v2.2") are still recognised.
+    _TRUST_REMOTE_CODE_MODEL_IDS = (
+        "kotoba-tech/kotoba-whisper-v2.2",
+    )
 
     def __init__(
         self,
@@ -64,6 +89,12 @@ class TransformersASR:
         logprob_threshold: Optional[float] = None,
         no_speech_threshold: Optional[float] = None,
         condition_on_previous: Optional[bool] = None,
+        # Kotoba-Whisper-v2.2 specific accuracy helpers (v1.9.1, verified 2026-04
+        # from https://huggingface.co/kotoba-tech/kotoba-whisper-v2.2 usage section).
+        # These kwargs are safely passed through; non-v2.2 models ignore them.
+        add_punctuation: Optional[bool] = None,
+        add_silence_start: Optional[float] = None,
+        add_silence_end: Optional[float] = None,
     ):
         """
         Initialize TransformersASR.
@@ -102,6 +133,10 @@ class TransformersASR:
         self.logprob_threshold = logprob_threshold
         self.no_speech_threshold = no_speech_threshold
         self.condition_on_previous = condition_on_previous
+        # Kotoba-Whisper-v2.2 pipeline-level extras
+        self.add_punctuation = add_punctuation
+        self.add_silence_start = add_silence_start
+        self.add_silence_end = add_silence_end
 
         # Pipeline is lazily loaded
         self.pipe = None
@@ -137,9 +172,28 @@ class TransformersASR:
             return self.device_request
 
     def _detect_dtype(self, device: str) -> torch.dtype:
-        """Detect best dtype for device."""
+        """Detect best dtype for device.
+
+        Model-aware selection in 'auto' mode:
+          * kotoba-whisper-v2.x on CUDA → float16 (matches the HF card's
+            validated configuration: torch_dtype=torch.float16).
+          * whisper-large-v3 and other generic whisper variants on CUDA →
+            bfloat16 (better dynamic range on Ampere/Ada GPUs).
+          * MPS (Apple Silicon) → float16 (bfloat16 unsupported).
+          * CPU → float32.
+
+        Explicit dtype_request values ('float16' / 'bfloat16' / 'float32')
+        always override auto-detection.
+        """
         if self.dtype_request == "auto":
             if "cuda" in device:
+                # kotoba-whisper-v2.x HF card explicitly recommends float16
+                # (https://huggingface.co/kotoba-tech/kotoba-whisper-v2.2).
+                # Using bfloat16 with this model works but is not the
+                # validated configuration.
+                model_id_lc = (self.model_id or "").lower()
+                if "kotoba-whisper-v2" in model_id_lc:
+                    return torch.float16
                 return torch.bfloat16
             if device == "mps":
                 return torch.float16  # MPS supports float16 but not bfloat16
@@ -186,6 +240,34 @@ class TransformersASR:
         if "cuda" in self._device and self.attn_implementation:
             model_kwargs["attn_implementation"] = self.attn_implementation
 
+        # kotoba-whisper-v2.2 ships a custom pipeline subclass that wires
+        # pyannote diarization + punctuators on top of the HF
+        # AutomaticSpeechRecognitionPipeline. The HF card's usage example
+        # calls `pipeline(..., trust_remote_code=True)`; without this flag,
+        # HF either errors out with a `ValueError` or silently falls back to
+        # the vanilla whisper pipeline and the v2.2 features (speaker IDs,
+        # add_punctuation, add_silence_start/end) become no-ops.
+        needs_trust_remote_code = any(
+            marker in (self.model_id or "")
+            for marker in self._TRUST_REMOTE_CODE_MODEL_IDS
+        )
+
+        pipeline_kwargs = dict(
+            task="automatic-speech-recognition",
+            model=self.model_id,
+            dtype=self._dtype,
+            device=self._device,
+            model_kwargs=model_kwargs if model_kwargs else None,
+            batch_size=self.batch_size,
+        )
+        if needs_trust_remote_code:
+            pipeline_kwargs["trust_remote_code"] = True
+            logger.debug(
+                "[TransformersASR PID %s] Enabling trust_remote_code=True "
+                "for custom v2.2 pipeline (model=%s)",
+                os.getpid(), self.model_id,
+            )
+
         start_time = time.time()
 
         try:
@@ -193,14 +275,7 @@ class TransformersASR:
                 "[TransformersASR PID %s] Calling HF pipeline() with model=%s...",
                 os.getpid(), self.model_id
             )
-            self.pipe = pipeline(
-                "automatic-speech-recognition",
-                model=self.model_id,
-                dtype=self._dtype,
-                device=self._device,
-                model_kwargs=model_kwargs if model_kwargs else None,
-                batch_size=self.batch_size
-            )
+            self.pipe = pipeline(**pipeline_kwargs)
 
             load_time = time.time() - start_time
             logger.info(f"  Loaded in {load_time:.1f}s")
@@ -296,6 +371,22 @@ class TransformersASR:
 
         start_time = time.time()
 
+        # Build extra pipeline kwargs for Kotoba-Whisper-v2.2 specific features
+        # (verified from HF model card, https://huggingface.co/kotoba-tech/kotoba-whisper-v2.2).
+        # On non-v2.2 models these keys are harmlessly dropped by the underlying
+        # trust_remote_code pipeline — we still guard with a model-id check.
+        pipe_extra: Dict[str, Any] = {}
+        is_kotoba_v22 = "kotoba-whisper-v2.2" in (self.model_id or "")
+        if is_kotoba_v22:
+            if self.add_punctuation is not None:
+                pipe_extra["add_punctuation"] = bool(self.add_punctuation)
+            if self.add_silence_start is not None:
+                pipe_extra["add_silence_start"] = float(self.add_silence_start)
+            if self.add_silence_end is not None:
+                pipe_extra["add_silence_end"] = float(self.add_silence_end)
+            if pipe_extra:
+                logger.debug(f"Kotoba-Whisper-v2.2 extras: {pipe_extra}")
+
         try:
             result = self.pipe(
                 str(audio_path),
@@ -304,6 +395,7 @@ class TransformersASR:
                 return_timestamps=return_timestamps,
                 generate_kwargs=generate_kwargs,
                 ignore_warning=True,  # Suppress chunk_length_s experimental warning
+                **pipe_extra,
             )
         except torch.cuda.OutOfMemoryError:
             logger.warning("CUDA out of memory. Reducing batch size and retrying...")
@@ -320,6 +412,7 @@ class TransformersASR:
                 return_timestamps=return_timestamps,
                 generate_kwargs=generate_kwargs,
                 ignore_warning=True,  # Suppress chunk_length_s experimental warning
+                **pipe_extra,
             )
             logger.info(f"Retry successful with batch_size={self.batch_size} (was {original_batch})")
 

@@ -1,10 +1,13 @@
 # =============================================================================
-# Kotoba Whisper v2.0 Model Configuration
+# Kotoba Whisper v2.2 Model Configuration
 # =============================================================================
 # Japanese-optimized distil-whisper model from kotoba-tech.
 # Uses chunked long-form algorithm for processing long audio files.
 #
-# Reference: https://huggingface.co/kotoba-tech/kotoba-whisper-v2.0
+# v2.2 (VERIFIED 2026-04, HF model card) adds built-in pyannote diarization
+# and punctuator post-processing while keeping the same distil-whisper base.
+#
+# Reference: https://huggingface.co/kotoba-tech/kotoba-whisper-v2.2
 # Paper: https://arxiv.org/abs/2412.01307
 # =============================================================================
 
@@ -14,11 +17,12 @@ kind: Model
 metadata:
   name: kotoba-whisper-v2
   ecosystem: transformers
-  displayName: "Kotoba Whisper v2.0"
+  displayName: "Kotoba Whisper v2.2"
   description: |
     Japanese-optimized distil-whisper model from kotoba-tech.
     Based on distil-large-v3 architecture with Japanese language tuning.
-    Excellent balance of speed and accuracy for Japanese audio.
+    v2.2 integrates speaker diarization (pyannote) and punctuation
+    post-processing in a single pipeline.
   version: "1.0.0"
   tags:
     - japanese
@@ -35,22 +39,45 @@ provider: transformers
 # Uses flat dot-prefix notation for clarity and easy patching
 spec:
   # --- Model Loading ---
-  model.id: "kotoba-tech/kotoba-whisper-v2.0"
+  # VERIFIED 2026-04 from HF model card (audit cross-check):
+  #   torch_dtype = torch.float16 if torch.cuda.is_available() else torch.float32
+  #   model_kwargs = {"attn_implementation": "sdpa"} if torch.cuda.is_available() else {}
+  #   pipe = pipeline(..., trust_remote_code=True)
+  # https://huggingface.co/kotoba-tech/kotoba-whisper-v2.2
+  #
+  # Two accuracy-critical points:
+  #   (1) trust_remote_code=True is REQUIRED for v2.2 — it ships a custom
+  #       AutomaticSpeechRecognitionPipeline subclass that wires pyannote
+  #       diarization and the punctuators post-processor. Without it HF
+  #       silently falls back to the vanilla Whisper pipeline, losing the
+  #       v2.2 features we document below.
+  #   (2) dtype=float16 on CUDA (the card's validated configuration). We
+  #       keep `auto` here; TransformersASR._detect_dtype() selects float16
+  #       for kotoba-whisper-v2.x and bfloat16 for generic whisper models.
+  model.id: "kotoba-tech/kotoba-whisper-v2.2"
   model.device: auto
-  model.dtype: auto
+  model.dtype: auto          # auto → float16 on CUDA for kotoba-whisper-v2.x
   model.attention: sdpa
+  model.trust_remote_code: true  # v2.2 custom pipeline (pyannote + punctuator)
 
   # --- Chunked Processing ---
+  # VERIFIED from HF card usage example:
+  #   pipe(audio, chunk_length_s=15, batch_size=8, ...)
+  # batch_size=8 (card value) > accuracy; 16 was a WhisperJAV over-eager setting.
   chunk.length_s: 15
   chunk.stride_s: null  # null = chunk_length / 6 (auto)
-  chunk.batch_size: 16
+  chunk.batch_size: 8
 
   # --- Decoding ---
+  # VERIFIED 2026 anti-hallucination best practice (faster-whisper batched path
+  # forces this False too, and OpenAI Whisper discussion #679 documents that
+  # disabling condition_on_previous forces the model to forget prior output,
+  # breaking failure-loop repetition patterns).
   decode.language: ja
   decode.task: transcribe
   decode.beam_size: 5
   decode.temperature: 0.0
-  decode.condition_on_previous: true
+  decode.condition_on_previous: false
 
   # --- Quality Thresholds ---
   quality.compression_ratio: 2.4
@@ -59,6 +86,18 @@ spec:
 
   # --- Timestamps ---
   timestamps.mode: segment  # "segment" or "word"
+
+  # --- Kotoba-Whisper-v2.2 pipeline-level accuracy helpers ---
+  # From the HF model card usage example:
+  #   result = pipe(..., add_punctuation=True,
+  #                 add_silence_start=0.5, add_silence_end=0.5)
+  # add_silence_start/end adds leading/trailing silence to improve the first and
+  # last segment's transcription (model card says this "sometimes improves the
+  # transcription quality"). Disabled by default so runs are deterministic; the
+  # `aggressive` preset turns them on for maximum line coverage.
+  v22.add_punctuation: false
+  v22.add_silence_start: 0.0
+  v22.add_silence_end: 0.0
 
 # =============================================================================
 # Sensitivity Presets
@@ -78,12 +117,18 @@ presets:
     {}
 
   aggressive:
-    # Lower thresholds, capture more detail
-    decode.beam_size: 7
+    # Lower thresholds, capture more detail (max line coverage).
+    # For accuracy-first workflows on RTX 4060 8GB we keep batch_size small
+    # and widen beam search instead.
+    decode.beam_size: 8
     decode.temperature: 0.1
     quality.no_speech: 0.4
     quality.logprob: -1.5
-    chunk.batch_size: 24
+    chunk.batch_size: 4
+    # v2.2-only accuracy helpers (see spec section for reference)
+    v22.add_punctuation: true
+    v22.add_silence_start: 0.5
+    v22.add_silence_end: 0.5
 
 # =============================================================================
 # GUI Hints

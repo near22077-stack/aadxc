@@ -206,13 +206,26 @@ class QwenASR:
 
     # v1.9.0: Increased token limit for max coverage
     # Calculation: 10 min audio x 400 chars/min x 2 tokens/char = 8000 tokens
-    # Default 8192 provides safe coverage for ~10 min audio segments
-    # For longer audio, scene detection should split into manageable chunks
+    # Default 8192 provides safe coverage for ~10 min audio segments.
+    # For longer audio, scene detection should split into manageable chunks.
+    #
+    # For reference (HF card https://huggingface.co/Qwen/Qwen3-ASR-1.7B):
+    #   - Default in the official `Qwen3ASRModel.from_pretrained` example: 256
+    #   - Evaluation used `max_new_tokens=1024` with greedy decoding
+    #   - Demo launcher uses 256 (transformers) / 2048 (vLLM)
+    # We deliberately oversize for long JAV scenes where the VAD group can
+    # push well past 5 minutes; the `_compute_dynamic_token_limit()` helper
+    # scales the budget per clip to avoid runaway generation.
     DEFAULT_MAX_NEW_TOKENS = 8192
 
     # qwen-asr internal limits (from qwen_asr.inference.utils)
     # Used for warnings and documentation
-    MAX_FORCE_ALIGN_SECONDS = 180  # 3 min limit when using ForcedAligner
+    # VERIFIED 2026-04: Qwen3-ForcedAligner-0.6B HF model card states:
+    # "timestamp prediction for arbitrary units within up to 5 minutes of speech"
+    # Source: https://huggingface.co/Qwen/Qwen3-ForcedAligner-0.6B
+    # Raising from 180s to 300s matches the official 5-minute limit, reducing
+    # unnecessary chunking and improving timestamp accuracy on Japanese (42.2ms AAS).
+    MAX_FORCE_ALIGN_SECONDS = 300  # 5 min official limit when using ForcedAligner
     MAX_ASR_SECONDS = 1200  # 20 min limit without ForcedAligner
 
     def __init__(
